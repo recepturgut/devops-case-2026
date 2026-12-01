@@ -134,23 +134,26 @@ jobs:
           chart=infra/helm/mern-stack
           helm lint "$chart" --strict
           helm lint "$chart" --strict -f "$chart/values-local.yaml"
-          helm template mern "$chart" -n mern > rendered.yaml
-          echo "rendered $(grep -c '^kind:' rendered.yaml) objects"
+          # Rendered output goes outside the workspace, so the Trivy config scan below only sees
+          # the chart itself (it renders it with its own Helm support).
+          helm template mern "$chart" -n mern > "$RUNNER_TEMP/rendered.yaml"
+          echo "rendered $(grep -c '^kind:' "$RUNNER_TEMP/rendered.yaml") objects"
       - name: Alert rules (promtool + every alert has severity and namespace labels)
         run: |
           helm template mern infra/helm/mern-stack -n mern --api-versions monitoring.coreos.com/v1 \
-            -s templates/monitoring.yaml > monitoring.yaml
+            -s templates/monitoring.yaml > "$RUNNER_TEMP/monitoring.yaml"
           python3 - <<'EOF'
-          import sys, yaml
-          docs = [d for d in yaml.safe_load_all(open("monitoring.yaml")) if d and d["kind"] == "PrometheusRule"]
+          import os, sys, yaml
+          tmp = os.environ["RUNNER_TEMP"]
+          docs = [d for d in yaml.safe_load_all(open(f"{tmp}/monitoring.yaml")) if d and d["kind"] == "PrometheusRule"]
           spec = docs[0]["spec"]
-          yaml.safe_dump(spec, open("rules.yaml", "w"))
+          yaml.safe_dump(spec, open(f"{tmp}/rules.yaml", "w"))
           bad = [r["alert"] for g in spec["groups"] for r in g["rules"]
                  if "alert" in r and not {"severity", "namespace"} <= set(r.get("labels", {}))]
           print(f"{sum(len(g['rules']) for g in spec['groups'])} rules; missing labels: {bad or 'none'}")
           sys.exit(1 if bad else 0)
           EOF
-          docker run --rm -v "$PWD/rules.yaml:/rules.yaml:ro" --entrypoint promtool \
+          docker run --rm -v "$RUNNER_TEMP/rules.yaml:/rules.yaml:ro" --entrypoint promtool \
             quay.io/prometheus/prometheus:v3.5.0 check rules /rules.yaml
       - name: shellcheck
         run: shellcheck -S warning infra/scripts/*.sh infra/setup/*.sh infra/monitoring/*.sh infra/helm/mern-stack/files/*.sh
