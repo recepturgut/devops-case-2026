@@ -1,5 +1,6 @@
 import React, { useState } from "react";
-import { useNavigate } from "react-router";
+import { useNavigate } from "react-router-dom";
+import { apiFetch } from "../api";
 
 export default function Create() {
  const [form, setForm] = useState({
@@ -7,6 +8,7 @@ export default function Create() {
    position: "",
    level: "",
  });
+ const [error, setError] = useState(null);
  const navigate = useNavigate();
 
  // These methods will update the state properties.
@@ -19,30 +21,26 @@ export default function Create() {
  // This function will handle the submission.
  async function onSubmit(e) {
    e.preventDefault();
+   setError(null);
 
    // When a post request is sent to the create url, we'll add a new record to the database.
-   const newPerson = { ...form };
-
-   await fetch("http://localhost:5050/record", {
-     method: "POST",
-     headers: {
-       "Content-Type": "application/json",
-     },
-     body: JSON.stringify(newPerson),
-   })
-   .catch(error => {
-     window.alert(error);
+   try {
+     await apiFetch("/record", { method: "POST", body: JSON.stringify({ ...form }) });
+   } catch (err) {
+     // Previously errors were swallowed and the user was redirected as if it had succeeded.
+     setError(err.message);
      return;
-   });
+   }
 
    setForm({ name: "", position: "", level: "" });
-   navigate("/");
+   navigate("/records");
  }
 
  // This following section will display the form that takes the input from the user.
  return (
    <div>
      <h3>Create New Record</h3>
+     {error && <div className="alert alert-danger" role="alert">{error}</div>}
      <form onSubmit={onSubmit}>
        <div className="form-group">
          <label htmlFor="name">Name</label>

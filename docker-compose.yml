@@ -1,0 +1,108 @@
+# Local stack for development and image verification (Kubernetes/Helm is the real deployment).
+#
+#   cp .env.example .env            # then fill in the passwords
+#   docker compose up -d --build    # mongo + backend + frontend  -> http://localhost:8080
+#   docker compose run --rm etl     # one ETL run (on demand; the CronJob does this hourly in k8s)
+#   docker compose down             # stop  (add -v to also delete the database volume)
+#
+# Networks mirror the Kubernetes NetworkPolicies:
+#   web    : frontend <-> backend          (the only network with a published port)
+#   data   : backend/etl <-> mongo         (internal: no internet access)
+#   egress : etl -> GitHub API
+
+name: mern-devops
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+
+services:
+  mongo:
+    image: mongo:8.0.38-noble
+    # Run mongod directly as the image's "mongodb" user (uid 999) instead of root + gosu.
+    user: "999:999"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USERNAME:-root}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?set MONGO_ROOT_PASSWORD in .env}
+      MONGO_APP_PASSWORD: ${MONGO_APP_PASSWORD:?set MONGO_APP_PASSWORD in .env}
+      MONGO_ETL_PASSWORD: ${MONGO_ETL_PASSWORD:?set MONGO_ETL_PASSWORD in .env}
+      MONGO_BACKUP_PASSWORD: ${MONGO_BACKUP_PASSWORD:-}
+      MONGO_RESTORE_PASSWORD: ${MONGO_RESTORE_PASSWORD:-}
+    volumes:
+      - mongo-data:/data/db
+      - ./infra/helm/mern-stack/files/init-users.js:/docker-entrypoint-initdb.d/10-init-users.js:ro
+    networks: [data]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--norc", "--eval", "quit(db.adminCommand('ping').ok ? 0 : 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  backend:
+    <<: *hardening
+    build:
+      context: ./mern-project/server
+      args:
+        APP_VERSION: ${APP_VERSION:-local}
+    image: mern-backend:${APP_VERSION:-local}
+    environment:
+      MONGODB_URI: mongodb://app:${MONGO_APP_PASSWORD}@mongo:27017/?authSource=admin
+      MONGODB_DB: mern_app
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    tmpfs: [/tmp]
+    networks: [web, data]
+    depends_on:
+      mongo:
+        condition: service_healthy
+
+  frontend:
+    <<: *hardening
+    build:
+      context: ./mern-project/client
+    image: mern-frontend:${APP_VERSION:-local}
+    environment:
+      BACKEND_URL: http://backend:5050
+    # nginx writes its pid/temp files to /tmp and renders its config into conf.d at start.
+    tmpfs:
+      - /tmp
+      - /etc/nginx/conf.d:uid=101,gid=101
+    ports:
+      - "127.0.0.1:8080:8080"
+    networks: [web]
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  etl:
+    <<: *hardening
+    restart: "no"
+    profiles: [etl]
+    build:
+      context: ./python-project
+    image: github-etl:${APP_VERSION:-local}
+    environment:
+      MONGODB_URI: mongodb://etl:${MONGO_ETL_PASSWORD}@mongo:27017/?authSource=admin
+      MONGODB_DB: github_etl
+      GITHUB_OWNERS: ${GITHUB_OWNERS:-kubernetes}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    tmpfs: [/tmp]
+    networks: [data, egress]
+    depends_on:
+      mongo:
+        condition: service_healthy
+
+networks:
+  web: {}
+  data:
+    internal: true
+  egress: {}
+
+volumes:
+  mongo-data: {}

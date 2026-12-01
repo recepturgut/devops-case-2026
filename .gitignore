@@ -1,0 +1,30 @@
+# dependencies / build output
+node_modules/
+build/
+dist/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# secrets - never commit
+.env
+.env.*
+!.env-example
+!.env.example
+config.env
+*.pem
+*.key
+kubeconfig*
+secrets/
+*.secret.yaml
+
+# backups produced locally
+backups/
+*.archive
+*.archive.gz
+
+# OS / editor
+.DS_Store
+Thumbs.db

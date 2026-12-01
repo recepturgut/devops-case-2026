@@ -1,0 +1,127 @@
+{{- if .Values.monitoring.enabled -}}
+{{- $fn := include "mern.fullname" . -}}
+{{- $ns := .Release.Namespace -}}
+{{- $m := .Values.monitoring -}}
+{{- $hasCRDs := .Capabilities.APIVersions.Has "monitoring.coreos.com/v1" -}}
+{{- if $hasCRDs }}
+# Prometheus scrapes every backend pod's /metrics (through the backend Service endpoints).
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ $fn }}-backend
+  labels: {{- include "mern.componentLabels" (dict "ctx" . "component" "backend") | nindent 4 }}
+spec:
+  selector:
+    matchLabels: {{- include "mern.selectorLabels" (dict "ctx" . "component" "backend") | nindent 6 }}
+  namespaceSelector:
+    matchNames: [{{ $ns }}]
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ $m.scrapeInterval }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ $fn }}-alerts
+  labels: {{- include "mern.labels" . | nindent 4 }}
+spec:
+  # Every rule sets "namespace" explicitly: aggregations (sum/max/or vector(0)) drop it, and
+  # Alertmanager routing / filtering relies on it.
+  groups:
+    - name: {{ $fn }}.availability
+      rules:
+        - alert: MernBackendDown
+          # No backend pod is up and scrapeable (all crashed, scaled to 0, or not ready).
+          expr: (sum(up{namespace="{{ $ns }}", job="{{ $fn }}-backend"}) or vector(0)) == 0
+          for: 1m
+          labels: { namespace: {{ $ns }}, severity: critical, component: backend }
+          annotations:
+            summary: "Backend API is down"
+            description: "No backend pod in {{ $ns }} has been up for 1 minute; the UI cannot reach the API."
+            runbook: "kubectl -n {{ $ns }} get pods -l app.kubernetes.io/name=backend; kubectl -n {{ $ns }} describe deploy {{ $fn }}-backend; helm -n {{ $ns }} history {{ .Release.Name }}"
+        - alert: MernDatabaseUnreachable
+          expr: max(backend_mongodb_up{namespace="{{ $ns }}", job="{{ $fn }}-backend"}) == 0
+          for: 1m
+          labels: { namespace: {{ $ns }}, severity: critical, component: mongo }
+          annotations:
+            summary: "Backend cannot reach MongoDB"
+            description: "All backend pods report backend_mongodb_up=0 for 1 minute; API requests return 503."
+            runbook: "kubectl -n {{ $ns }} get pod {{ $fn }}-mongo-0; kubectl -n {{ $ns }} logs {{ $fn }}-mongo-0 --tail=50"
+        - alert: MernBackendHighErrorRate
+          expr: |
+            sum(rate(http_requests_total{namespace="{{ $ns }}", job="{{ $fn }}-backend", status=~"5.."}[5m]))
+              / sum(rate(http_requests_total{namespace="{{ $ns }}", job="{{ $fn }}-backend"}[5m])) > 0.05
+          for: 5m
+          labels: { namespace: {{ $ns }}, severity: critical, component: backend }
+          annotations:
+            summary: "Backend 5xx ratio above 5%"
+            description: "{{`{{ $value | humanizePercentage }}`}} of backend requests failed with 5xx over the last 5 minutes."
+        - alert: MernPodCrashLooping
+          expr: increase(kube_pod_container_status_restarts_total{namespace="{{ $ns }}"}[15m]) > 3
+          labels: { namespace: {{ $ns }}, severity: warning }
+          annotations:
+            summary: "Container restarting repeatedly"
+            description: "{{`{{ $labels.pod }}/{{ $labels.container }}`}} restarted {{`{{ $value | humanize }}`}} times in 15 minutes."
+    - name: {{ $fn }}.jobs
+      rules:
+        - alert: MernBackupFailed
+          # A backup Job (scheduled or manual) failed in the last 2 hours.
+          expr: |
+            (
+              kube_job_status_failed{namespace="{{ $ns }}"} > 0
+              and on(namespace, job_name) (time() - kube_job_status_start_time{namespace="{{ $ns }}"}) < 7200
+            )
+            * on(namespace, job_name) group_left(owner_name)
+              kube_job_owner{namespace="{{ $ns }}", owner_kind="CronJob", owner_name="{{ $fn }}-backup"}
+          labels: { namespace: {{ $ns }}, severity: critical, component: backup }
+          annotations:
+            summary: "MongoDB backup failed"
+            description: "Backup job {{`{{ $labels.job_name }}`}} failed. The newest restorable backup is getting older (RPO at risk)."
+            runbook: "kubectl -n {{ $ns }} logs job/{{`{{ $labels.job_name }}`}}; infra/scripts/mongo-backup.sh backup; docs/backup-restore.md"
+        - alert: MernBackupTooOld
+          # No successful scheduled backup for 2h (> 2 missed hourly runs) -> RPO target (1h) breached.
+          expr: |
+            (time() - kube_cronjob_status_last_successful_time{namespace="{{ $ns }}", cronjob="{{ $fn }}-backup"}) > 7200
+            or
+            ((time() - kube_cronjob_created{namespace="{{ $ns }}", cronjob="{{ $fn }}-backup"}) > 7200
+              unless kube_cronjob_status_last_successful_time{namespace="{{ $ns }}", cronjob="{{ $fn }}-backup"})
+          labels: { namespace: {{ $ns }}, severity: critical, component: backup }
+          annotations:
+            summary: "No successful MongoDB backup for more than 2 hours"
+            description: "The RPO target of 1 hour is breached."
+        - alert: MernEtlJobFailed
+          expr: |
+            (
+              kube_job_status_failed{namespace="{{ $ns }}"} > 0
+              and on(namespace, job_name) (time() - kube_job_status_start_time{namespace="{{ $ns }}"}) < 3600
+            )
+            * on(namespace, job_name) group_left(owner_name)
+              kube_job_owner{namespace="{{ $ns }}", owner_kind="CronJob", owner_name="{{ $fn }}-etl"}
+          labels: { namespace: {{ $ns }}, severity: warning, component: etl }
+          annotations:
+            summary: "GitHub ETL run failed"
+            description: "ETL job {{`{{ $labels.job_name }}`}} failed (GitHub API error, rate limit or MongoDB write error)."
+            runbook: "kubectl -n {{ $ns }} logs job/{{`{{ $labels.job_name }}`}} | grep -E 'error|critical'"
+        - alert: MernEtlStale
+          expr: (time() - kube_cronjob_status_last_successful_time{namespace="{{ $ns }}", cronjob="{{ $fn }}-etl"}) > 10800
+          labels: { namespace: {{ $ns }}, severity: critical, component: etl }
+          annotations:
+            summary: "No successful ETL run for more than 3 hours"
+            description: "Repository data in MongoDB is stale (hourly schedule, 3 runs missed or failed)."
+{{- end }}
+{{- if $m.dashboard.enabled }}
+---
+# Picked up by the Grafana sidecar (label grafana_dashboard=1, all namespaces).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fn }}-grafana-dashboard
+  labels:
+    {{- include "mern.labels" . | nindent 4 }}
+    grafana_dashboard: "1"
+data:
+  mern-stack.json: |-
+{{ .Files.Get "files/grafana-dashboard.json" | replace "__NAMESPACE__" $ns | replace "__FULLNAME__" $fn | indent 4 }}
+{{- end }}
+{{- end }}

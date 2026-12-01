@@ -1,0 +1,107 @@
+{{- if .Values.backup.enabled -}}
+{{- $fn := include "mern.fullname" . -}}
+{{- $b := .Values.backup -}}
+{{- $dbs := printf "%s %s" .Values.backend.database .Values.etl.database -}}
+# Backup storage. "keep": helm uninstall must never delete the backups.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $fn }}-backups
+  labels: {{- include "mern.componentLabels" (dict "ctx" . "component" "backup") | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with $b.persistence.storageClassName }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $b.persistence.size }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fn }}-backup-scripts
+  labels: {{- include "mern.componentLabels" (dict "ctx" . "component" "backup") | nindent 4 }}
+data:
+  backup.sh: |-
+{{ .Files.Get "files/backup.sh" | indent 4 }}
+  restore.sh: |-
+{{ .Files.Get "files/restore.sh" | indent 4 }}
+{{- range $job := list "backup" "restore" }}
+{{- $ctx := dict "ctx" $ "component" $job }}
+{{- $secret := include "mern.secret" (dict "ctx" $ "key" (ternary "mongoBackup" "mongoRestore" (eq $job "backup")) "default" (printf "mongo-%s" $job)) }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $fn }}-{{ $job }}
+  labels: {{- include "mern.componentLabels" $ctx | nindent 4 }}
+  {{- if eq $job "restore" }}
+  annotations:
+    description: >-
+      Never scheduled (suspended). Template for on-demand restore Jobs:
+      infra/scripts/restore.sh creates a Job from it with the chosen backup file.
+  {{- end }}
+spec:
+  {{- if eq $job "backup" }}
+  schedule: {{ $b.schedule | quote }}
+  suspend: {{ $b.suspend }}
+  {{- else }}
+  schedule: "0 0 1 1 *"
+  suspend: true
+  {{- end }}
+  timeZone: {{ $b.timeZone | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 900
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    metadata:
+      labels: {{- include "mern.componentLabels" $ctx | nindent 8 }}
+    spec:
+      backoffLimit: {{ ternary $b.backoffLimit 0 (eq $job "backup") }}
+      activeDeadlineSeconds: {{ $b.activeDeadlineSeconds }}
+      template:
+        metadata:
+          labels:
+            {{- include "mern.componentLabels" $ctx | nindent 12 }}
+            mern-stack.io/mongo-client: "true"
+        spec:
+          restartPolicy: Never
+          serviceAccountName: {{ $fn }}-mongo
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext: {{- include "mern.podSecurityContext" 999 | nindent 12 }}
+          containers:
+            - name: {{ $job }}
+              # Same image as the database: mongodump/mongorestore match the server version.
+              image: "{{ $.Values.mongo.image.repository }}:{{ $.Values.mongo.image.tag }}"
+              imagePullPolicy: {{ $.Values.mongo.image.pullPolicy }}
+              command: ["sh", "/scripts/{{ $job }}.sh"]
+              env:
+                {{- include "mern.mongoEnv" (dict "ctx" $ "secret" $secret) | nindent 16 }}
+                - name: BACKUP_DIR
+                  value: /backups
+                - name: BACKUP_DATABASES
+                  value: {{ $dbs | quote }}
+                - name: BACKUP_KEEP
+                  value: {{ $b.keep | quote }}
+              resources: {{- toYaml $b.resources | nindent 16 }}
+              securityContext: {{- include "mern.containerSecurityContext" $ | nindent 16 }}
+              volumeMounts:
+                - { name: backups, mountPath: /backups, readOnly: {{ eq $job "restore" }} }
+                - { name: scripts, mountPath: /scripts, readOnly: true }
+                - { name: tmp, mountPath: /tmp }
+          volumes:
+            - name: backups
+              persistentVolumeClaim:
+                claimName: {{ $fn }}-backups
+            - name: scripts
+              configMap:
+                name: {{ $fn }}-backup-scripts
+            - name: tmp
+              emptyDir: { sizeLimit: 64Mi }
+{{- end }}
+{{- end }}

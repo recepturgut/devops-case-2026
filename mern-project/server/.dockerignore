@@ -1,0 +1,15 @@
+# Only the runtime sources are copied; keep everything else out of the build context.
+node_modules
+npm-debug.log*
+test
+coverage
+.env
+.env.*
+config.env
+*.pem
+*.key
+.git
+.gitignore
+.dockerignore
+Dockerfile
+*.md

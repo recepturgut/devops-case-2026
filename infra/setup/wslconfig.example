@@ -1,0 +1,7 @@
+# Copy to %UserProfile%\.wslconfig on the Windows host, then run: wsl --shutdown
+[wsl2]
+memory=6GB
+processors=4
+swap=4GB
+# k3s >= 1.35 (kubelet) refuses to run on cgroup v1; force a pure cgroup v2 hierarchy.
+kernelCommandLine = cgroup_no_v1=all systemd.unified_cgroup_hierarchy=1

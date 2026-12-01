@@ -1,0 +1,139 @@
+{{- $ctx := dict "ctx" . "component" "backend" -}}
+{{- $name := printf "%s-backend" (include "mern.fullname" .) -}}
+{{- $c := .Values.backend -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels: {{- include "mern.componentLabels" $ctx | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector: {{- include "mern.selectorLabels" $ctx | nindent 4 }}
+  ports:
+    - name: http
+      port: 5050
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels: {{- include "mern.componentLabels" $ctx | nindent 4 }}
+spec:
+  {{- if not $c.autoscaling.enabled }}
+  replicas: {{ $c.replicaCount }}
+  {{- end }}
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0     # never drop below the desired count during a rollout
+      maxSurge: 1
+  selector:
+    matchLabels: {{- include "mern.selectorLabels" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "mern.componentLabels" $ctx | nindent 8 }}
+        mern-stack.io/mongo-client: "true"
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "5050"
+        prometheus.io/path: /metrics
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- include "mern.imagePullSecrets" . | nindent 6 }}
+      terminationGracePeriodSeconds: 30
+      securityContext: {{- include "mern.podSecurityContext" 1000 | nindent 8 }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels: {{- include "mern.selectorLabels" $ctx | nindent 20 }}
+      containers:
+        - name: backend
+          image: {{ include "mern.image" (dict "ctx" . "image" $c.image) | quote }}
+          imagePullPolicy: {{ .Values.global.imagePullPolicy }}
+          ports:
+            - name: http
+              containerPort: 5050
+          env:
+            {{- include "mern.mongoEnv" (dict "ctx" . "secret" (include "mern.secret" (dict "ctx" . "key" "mongoApp" "default" "mongo-app")) "db" $c.database) | nindent 12 }}
+            - name: PORT
+              value: "5050"
+            - name: LOG_LEVEL
+              value: {{ .Values.global.logLevel | quote }}
+            - name: APP_VERSION
+              value: {{ include "mern.appVersion" (dict "ctx" . "image" $c.image) | quote }}
+            - name: SHUTDOWN_TIMEOUT_MS
+              value: {{ $c.shutdownTimeoutMs | quote }}
+            {{- with $c.corsOrigin }}
+            - name: CORS_ORIGIN
+              value: {{ . | quote }}
+            {{- end }}
+          # /healthz: process is alive (no DB check, so a DB outage does not restart pods).
+          # /readyz : DB reachable and not shutting down (pod leaves the Service otherwise).
+          startupProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 2
+            failureThreshold: 15
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          lifecycle:
+            # Give endpoints/ingress time to drop this pod before SIGTERM starts the shutdown.
+            preStop:
+              sleep: { seconds: 5 }
+          resources: {{- toYaml $c.resources | nindent 12 }}
+          securityContext: {{- include "mern.containerSecurityContext" . | nindent 12 }}
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: tmp
+          emptyDir: { sizeLimit: 64Mi }
+{{- if $c.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $name }}
+  labels: {{- include "mern.componentLabels" $ctx | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ $name }}
+  minReplicas: {{ $c.autoscaling.minReplicas }}
+  maxReplicas: {{ $c.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ $c.autoscaling.targetCPUUtilizationPercentage }}
+{{- end }}
+{{- if $c.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}
+  labels: {{- include "mern.componentLabels" $ctx | nindent 4 }}
+spec:
+  minAvailable: {{ $c.pdb.minAvailable }}
+  selector:
+    matchLabels: {{- include "mern.selectorLabels" $ctx | nindent 6 }}
+{{- end }}

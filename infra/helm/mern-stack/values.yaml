@@ -1,0 +1,145 @@
+# Default values. Environment specific overrides live next to this file (values-local.yaml).
+# No secret values here: the chart only references Kubernetes Secrets by name
+# (created out-of-band by infra/scripts/create-secrets.sh or an external secret manager).
+
+global:
+  # Registry prefix for the application images, e.g. "ghcr.io/<owner>". Empty = local images.
+  imageRegistry: ""
+  # One tag for all application images (CI sets the git SHA). Empty = each component's
+  # image.tag, and if that is empty too, the chart's appVersion.
+  imageTag: ""
+  imagePullPolicy: IfNotPresent
+  imagePullSecrets: []
+  logLevel: info
+
+# Names of the Kubernetes Secrets (keys: username, password; github: token).
+# Empty = "<release>-<name>", which is what create-secrets.sh creates.
+secrets:
+  mongoRoot: ""      # -> <release>-mongo-root
+  mongoApp: ""       # -> <release>-mongo-app
+  mongoEtl: ""       # -> <release>-mongo-etl
+  mongoBackup: ""    # -> <release>-mongo-backup   (optional)
+  mongoRestore: ""   # -> <release>-mongo-restore  (optional)
+  github: ""         # -> <release>-github         (optional, raises the GitHub rate limit)
+
+# --------------------------------------------------------------------------- frontend
+frontend:
+  image:
+    repository: mern-frontend
+    tag: ""
+  replicaCount: 2
+  resources:
+    requests: { cpu: 20m, memory: 32Mi }
+    limits: { memory: 128Mi }
+  pdb:
+    enabled: true
+    minAvailable: 1
+
+# --------------------------------------------------------------------------- backend
+backend:
+  image:
+    repository: mern-backend
+    tag: ""
+  replicaCount: 2
+  database: mern_app
+  shutdownTimeoutMs: 10000
+  corsOrigin: ""           # empty = same-origin only (the frontend proxies /api)
+  resources:
+    requests: { cpu: 50m, memory: 96Mi }
+    limits: { memory: 256Mi }
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 4
+    targetCPUUtilizationPercentage: 70
+  pdb:
+    enabled: true
+    minAvailable: 1
+
+# --------------------------------------------------------------------------- mongo
+mongo:
+  image:
+    repository: docker.io/library/mongo
+    tag: 8.0.38-noble
+    pullPolicy: IfNotPresent
+  # Keep WiredTiger's cache well below the memory limit (default would be 50% of RAM-1GB).
+  wiredTigerCacheSizeGB: 0.25
+  persistence:
+    storageClassName: local-path
+    size: 2Gi
+    # Keep the data volume when the release is uninstalled or the StatefulSet is scaled down.
+    retainOnDelete: true
+  resources:
+    requests: { cpu: 100m, memory: 384Mi }
+    limits: { memory: 1Gi }
+
+# --------------------------------------------------------------------------- etl
+etl:
+  enabled: true
+  image:
+    repository: github-etl
+    tag: ""
+  schedule: "0 * * * *"     # hourly, at minute 0
+  timeZone: Etc/UTC
+  suspend: false
+  database: github_etl
+  collection: repositories
+  githubOwners: kubernetes   # comma separated users/orgs
+  githubMaxPages: 5
+  backoffLimit: 2
+  activeDeadlineSeconds: 900
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  resources:
+    requests: { cpu: 50m, memory: 96Mi }
+    limits: { memory: 256Mi }
+
+# --------------------------------------------------------------------------- backup
+# mongodump of the backend and ETL databases into a dedicated PVC (see docs/backup-restore.md).
+backup:
+  enabled: true
+  schedule: "30 * * * *"     # hourly at :30 (ETL runs at :00)  ->  RPO <= 1 hour
+  timeZone: Etc/UTC
+  suspend: false
+  keep: 168                  # newest 168 archives = 7 days of hourly backups
+  backoffLimit: 1
+  activeDeadlineSeconds: 1800
+  persistence:
+    storageClassName: local-path
+    size: 2Gi
+  resources:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { memory: 512Mi }
+
+# --------------------------------------------------------------------------- monitoring
+# ServiceMonitor + PrometheusRule (alerts) are rendered only when the Prometheus Operator
+# CRDs exist in the cluster (infra/monitoring/install.sh); the Grafana dashboard is a ConfigMap.
+monitoring:
+  enabled: true
+  scrapeInterval: 30s
+  dashboard:
+    enabled: true
+
+# --------------------------------------------------------------------------- ingress
+ingress:
+  enabled: true
+  className: traefik
+  host: mern.local
+  annotations: {}
+  tls:
+    enabled: false
+    secretName: ""           # an existing TLS secret (e.g. issued by cert-manager)
+
+# --------------------------------------------------------------------------- network policies
+networkPolicy:
+  enabled: true
+  # Where the ingress controller pods run (allowed to reach the frontend).
+  ingressController:
+    namespace: kube-system
+    podLabels:
+      app.kubernetes.io/name: traefik
+  # Namespace of Prometheus (allowed to scrape backend /metrics). Empty = nobody.
+  metricsNamespace: monitoring
+  # The ETL needs the GitHub API: HTTPS to public addresses only.
+  etlEgressCIDR: 0.0.0.0/0
+  etlEgressExcept: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16]

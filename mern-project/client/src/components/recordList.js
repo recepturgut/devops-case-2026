@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
+import { apiFetch } from "../api";
 
 const Record = (props) => (
  <tr>
@@ -22,34 +23,25 @@ const Record = (props) => (
 export default function RecordList() {
  const [records, setRecords] = useState([]);
 
- // This method fetches the records from the database.
+ // This method fetches the records from the database (once, on mount).
  useEffect(() => {
-   async function getRecords() {
-     const response = await fetch(`http://localhost:5050/record/`);
-
-     if (!response.ok) {
-       const message = `An error occurred: ${response.statusText}`;
-       window.alert(message);
-       return;
-     }
-
-     const records = await response.json();
-     setRecords(records);
-   }
-
-   getRecords();
-
-   return;
- }, [records.length]);
+   apiFetch("/record/")
+     .then(setRecords)
+     .catch((err) => window.alert(`An error occurred: ${err.message}`));
+ }, []);
 
  // This method will delete a record
  async function deleteRecord(id) {
-   await fetch(`http://localhost:5050/record/${id}`, {
-     method: "DELETE"
-   });
-
-   const newRecords = records.filter((el) => el._id !== id);
-   setRecords(newRecords);
+   try {
+     await apiFetch(`/record/${id}`, { method: "DELETE" });
+   } catch (err) {
+     // Only remove the row from the UI if the backend actually deleted it.
+     if (err.status !== 404) {
+       window.alert(`Delete failed: ${err.message}`);
+       return;
+     }
+   }
+   setRecords((prev) => prev.filter((el) => el._id !== id));
  }
 
  // This method will map out the records on the table

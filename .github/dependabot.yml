@@ -1,0 +1,22 @@
+# Weekly dependency and base-image updates; each PR runs the full CI (tests + Trivy).
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /mern-project/server
+    schedule: { interval: weekly }
+    groups:
+      minor-and-patch: { update-types: [minor, patch] }
+  - package-ecosystem: npm
+    directory: /mern-project/client
+    schedule: { interval: weekly }
+    groups:
+      minor-and-patch: { update-types: [minor, patch] }
+  - package-ecosystem: pip
+    directory: /python-project
+    schedule: { interval: weekly }
+  - package-ecosystem: docker
+    directories: [/mern-project/server, /mern-project/client, /python-project]
+    schedule: { interval: weekly }
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }

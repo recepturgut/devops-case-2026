@@ -1,0 +1,8 @@
+# Single-node k3s on WSL2: images are built locally and imported into k3s' containerd
+# (infra/scripts/build-images.sh), so there is no registry and the tag is "local".
+global:
+  imageTag: local
+  imagePullPolicy: IfNotPresent
+
+ingress:
+  host: mern.local

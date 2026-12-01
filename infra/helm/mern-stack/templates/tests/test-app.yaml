@@ -1,0 +1,34 @@
+{{- /* `helm test <release>`: the full path frontend -> backend -> MongoDB answers. */ -}}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "mern.fullname" . }}-test-app
+  labels:
+    {{- include "mern.componentLabels" (dict "ctx" . "component" "helm-test") | nindent 4 }}
+    mern-stack.io/frontend-client: "true"
+  annotations:
+    helm.sh/hook: test
+    # Keep the finished pod (for `helm test --logs`); it is replaced on the next test run.
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext: {{- include "mern.podSecurityContext" 1000 | nindent 4 }}
+  containers:
+    - name: smoke
+      # The backend image already contains busybox wget; no extra image to pull.
+      image: {{ include "mern.image" (dict "ctx" . "image" .Values.backend.image) | quote }}
+      imagePullPolicy: {{ .Values.global.imagePullPolicy }}
+      command: ["sh", "-c"]
+      args:
+        - |
+          set -e
+          url="http://{{ include "mern.fullname" . }}-frontend.{{ .Release.Namespace }}.svc"
+          wget -qO- "$url/healthz"
+          body=$(wget -qO- "$url/api/healthcheck/")
+          echo "$body"
+          echo "$body" | grep -q '"db":"up"'
+      resources:
+        requests: { cpu: 10m, memory: 16Mi }
+        limits: { memory: 64Mi }
+      securityContext: {{- include "mern.containerSecurityContext" . | nindent 8 }}

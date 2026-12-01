@@ -1,0 +1,67 @@
+{{- if .Values.etl.enabled -}}
+{{- $ctx := dict "ctx" . "component" "etl" -}}
+{{- $name := printf "%s-etl" (include "mern.fullname" .) -}}
+{{- $c := .Values.etl -}}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $name }}
+  labels: {{- include "mern.componentLabels" $ctx | nindent 4 }}
+spec:
+  schedule: {{ $c.schedule | quote }}
+  timeZone: {{ $c.timeZone | quote }}
+  suspend: {{ $c.suspend }}
+  # A run that is still going when the next one is due: skip the new one (no overlapping upserts).
+  concurrencyPolicy: Forbid
+  # If the controller was down at the scheduled time, still start within 10 minutes.
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: {{ $c.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ $c.failedJobsHistoryLimit }}
+  jobTemplate:
+    metadata:
+      labels: {{- include "mern.componentLabels" $ctx | nindent 8 }}
+    spec:
+      backoffLimit: {{ $c.backoffLimit }}
+      activeDeadlineSeconds: {{ $c.activeDeadlineSeconds }}
+      template:
+        metadata:
+          labels:
+            {{- include "mern.componentLabels" $ctx | nindent 12 }}
+            mern-stack.io/mongo-client: "true"
+            mern-stack.io/internet-egress: "true"
+        spec:
+          # Never: every retry is a new pod, so the logs of failed attempts are kept.
+          restartPolicy: Never
+          serviceAccountName: {{ $name }}
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          {{- include "mern.imagePullSecrets" . | nindent 10 }}
+          securityContext: {{- include "mern.podSecurityContext" 10001 | nindent 12 }}
+          containers:
+            - name: etl
+              image: {{ include "mern.image" (dict "ctx" . "image" $c.image) | quote }}
+              imagePullPolicy: {{ .Values.global.imagePullPolicy }}
+              env:
+                {{- include "mern.mongoEnv" (dict "ctx" . "secret" (include "mern.secret" (dict "ctx" . "key" "mongoEtl" "default" "mongo-etl")) "db" $c.database) | nindent 16 }}
+                - name: MONGODB_COLLECTION
+                  value: {{ $c.collection | quote }}
+                - name: GITHUB_OWNERS
+                  value: {{ $c.githubOwners | quote }}
+                - name: GITHUB_MAX_PAGES
+                  value: {{ $c.githubMaxPages | quote }}
+                - name: GITHUB_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "mern.secret" (dict "ctx" . "key" "github" "default" "github") }}
+                      key: token
+                      optional: true
+                - name: LOG_LEVEL
+                  value: {{ .Values.global.logLevel | quote }}
+              resources: {{- toYaml $c.resources | nindent 16 }}
+              securityContext: {{- include "mern.containerSecurityContext" . | nindent 16 }}
+              volumeMounts:
+                - { name: tmp, mountPath: /tmp }
+          volumes:
+            - name: tmp
+              emptyDir: { sizeLimit: 32Mi }
+{{- end }}

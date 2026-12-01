@@ -1,5 +1,7 @@
 # CASE END ANSWERS
 
+> **Submission note:** The answers to these questions are in Turkish in [`CASE_SONU_CEVAPLARI.md`](CASE_SONU_CEVAPLARI.md) (same 16 questions, same order). This English template is kept unchanged.
+
 Answer all questions below by relating them directly to your implementation.
 
 Answers should be concise, specific, and detailed enough to explain your technical decisions. Where appropriate, reference the relevant source file, manifest, pipeline step, or document path.

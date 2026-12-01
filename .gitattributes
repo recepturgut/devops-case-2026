@@ -1,0 +1,7 @@
+# Normalise line endings: scripts and manifests run inside Linux containers.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.ico binary
+*.docx binary
+*.pdf binary

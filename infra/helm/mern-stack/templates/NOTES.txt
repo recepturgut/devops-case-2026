@@ -1,0 +1,22 @@
+{{ .Chart.Name }} {{ .Chart.Version }} deployed as "{{ .Release.Name }}" in namespace "{{ .Release.Namespace }}" (revision {{ .Release.Revision }}).
+
+Status:
+  kubectl -n {{ .Release.Namespace }} get pods,svc,ingress,cronjob,pvc
+
+{{- if .Values.ingress.enabled }}
+
+Open the app:
+  http://{{ .Values.ingress.host | default "<node-ip>" }}/
+  (local k3s on WSL2: map {{ .Values.ingress.host }} to the WSL IP, see README "Accessing the app")
+{{- end }}
+
+Smoke test:
+  helm test {{ .Release.Name }} -n {{ .Release.Namespace }}
+{{- if .Values.etl.enabled }}
+
+Run the ETL now instead of waiting for "{{ .Values.etl.schedule }}":
+  kubectl -n {{ .Release.Namespace }} create job --from=cronjob/{{ include "mern.fullname" . }}-etl etl-manual-$(date +%s)
+{{- end }}
+
+Roll back to the previous revision:
+  helm -n {{ .Release.Namespace }} rollback {{ .Release.Name }}

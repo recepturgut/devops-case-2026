@@ -1,0 +1,136 @@
+{{- $ctx := dict "ctx" . "component" "mongo" -}}
+{{- $name := printf "%s-mongo" (include "mern.fullname" .) -}}
+{{- $m := .Values.mongo -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-init
+  labels: {{- include "mern.componentLabels" $ctx | nindent 4 }}
+data:
+  10-init-users.js: |-
+{{ .Files.Get "files/init-users.js" | indent 4 }}
+---
+# Headless service: stable DNS name for the StatefulSet pod (<name>-0.<name>).
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels: {{- include "mern.componentLabels" $ctx | nindent 4 }}
+spec:
+  clusterIP: None
+  selector: {{- include "mern.selectorLabels" $ctx | nindent 4 }}
+  ports:
+    - name: mongo
+      port: 27017
+      targetPort: mongo
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels: {{- include "mern.componentLabels" $ctx | nindent 4 }}
+spec:
+  serviceName: {{ $name }}
+  replicas: 1
+  {{- if $m.persistence.retainOnDelete }}
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  {{- end }}
+  selector:
+    matchLabels: {{- include "mern.selectorLabels" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "mern.componentLabels" $ctx | nindent 8 }}
+      annotations:
+        checksum/init: {{ .Files.Get "files/init-users.js" | sha256sum }}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
+      securityContext: {{- include "mern.podSecurityContext" 999 | nindent 8 }}
+      containers:
+        - name: mongo
+          image: "{{ $m.image.repository }}:{{ $m.image.tag }}"
+          imagePullPolicy: {{ $m.image.pullPolicy }}
+          # The image entrypoint prepends "mongod" and adds --auth when a root user is configured.
+          args: ["--wiredTigerCacheSizeGB", {{ $m.wiredTigerCacheSizeGB | quote }}]
+          ports:
+            - name: mongo
+              containerPort: 27017
+          env:
+            - name: MONGO_INITDB_ROOT_USERNAME
+              valueFrom:
+                secretKeyRef: { name: {{ include "mern.secret" (dict "ctx" . "key" "mongoRoot" "default" "mongo-root") }}, key: username }
+            - name: MONGO_INITDB_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: {{ include "mern.secret" (dict "ctx" . "key" "mongoRoot" "default" "mongo-root") }}, key: password }
+            # Users created by files/init-users.js on the first start of an empty volume.
+            {{- range $u := list (list "APP" "mongoApp" "mongo-app" false) (list "ETL" "mongoEtl" "mongo-etl" false) (list "BACKUP" "mongoBackup" "mongo-backup" true) (list "RESTORE" "mongoRestore" "mongo-restore" true) }}
+            {{- $secret := include "mern.secret" (dict "ctx" $ "key" (index $u 1) "default" (index $u 2)) }}
+            - name: MONGO_{{ index $u 0 }}_USERNAME
+              valueFrom:
+                secretKeyRef: { name: {{ $secret }}, key: username, optional: {{ index $u 3 }} }
+            - name: MONGO_{{ index $u 0 }}_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: {{ $secret }}, key: password, optional: {{ index $u 3 }} }
+            {{- end }}
+            - name: MONGO_APP_DB
+              value: {{ .Values.backend.database | quote }}
+            - name: MONGO_ETL_DB
+              value: {{ .Values.etl.database | quote }}
+          startupProbe:
+            tcpSocket: { port: mongo }
+            periodSeconds: 5
+            failureThreshold: 36       # first start (init scripts) may take a while
+          livenessProbe:
+            tcpSocket: { port: mongo }
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command: ["mongosh", "--quiet", "--norc", "--eval", "quit(db.adminCommand('ping').ok ? 0 : 1)"]
+            periodSeconds: 15
+            timeoutSeconds: 10
+            failureThreshold: 3
+          resources: {{- toYaml $m.resources | nindent 12 }}
+          securityContext: {{- include "mern.containerSecurityContext" . | nindent 12 }}
+          volumeMounts:
+            - { name: data, mountPath: /data/db }
+            - { name: configdb, mountPath: /data/configdb }
+            - { name: tmp, mountPath: /tmp }
+            - { name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true }
+            {{- if .Values.backup.enabled }}
+            # Read-only here. Mounting it makes the (WaitForFirstConsumer) backup PVC bind on the
+            # database node at install time, so `helm --wait` does not hang until the first
+            # backup run; the backup/restore Jobs land on the same node and mount it read-write.
+            - { name: backups, mountPath: /backups, readOnly: true }
+            {{- end }}
+      volumes:
+        {{- if .Values.backup.enabled }}
+        - name: backups
+          persistentVolumeClaim:
+            claimName: {{ include "mern.fullname" . }}-backups
+            readOnly: true
+        {{- end }}
+        - name: configdb
+          emptyDir: { sizeLimit: 16Mi }
+        - name: tmp
+          emptyDir: { sizeLimit: 64Mi }
+        - name: init
+          configMap:
+            name: {{ $name }}-init
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels: {{- include "mern.selectorLabels" $ctx | nindent 10 }}
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with $m.persistence.storageClassName }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $m.persistence.size }}

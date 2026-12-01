@@ -1,0 +1,115 @@
+# kube-prometheus-stack 93.11.0, tuned for a single-node k3s (WSL2, ~6 GB RAM).
+# Installed by infra/monitoring/install.sh into the "monitoring" namespace.
+# The application's own ServiceMonitor / PrometheusRule / dashboard come from the app chart
+# (infra/helm/mern-stack/templates/monitoring.yaml).
+
+# k3s runs etcd/scheduler/controller-manager/kube-proxy inside the k3s binary; they are not
+# scrapeable as separate targets and would only produce false "target down" alerts.
+kubeEtcd: { enabled: false }
+kubeScheduler: { enabled: false }
+kubeControllerManager: { enabled: false }
+kubeProxy: { enabled: false }
+windowsMonitoring: { enabled: false }
+
+defaultRules:
+  rules:
+    etcd: false
+    kubeSchedulerAlerting: false
+    kubeSchedulerRecording: false
+    kubeControllerManager: false
+    kubeProxy: false
+    windows: false
+  disabled:
+    # WSL2 clock drift: process_start_time_seconds of every process moves back ~1s per minute
+    # (realtime clock is corrected by the Windows time sync, uptime is not), so
+    # changes(process_start_time_seconds[10m]) > 4 fires without any restart.
+    # Restarts are covered by MernPodCrashLooping / KubePodCrashLooping (kubelet restart counter).
+    # Not needed on a regular VM.
+    AlertmanagerClusterCrashlooping: true
+
+# Host metrics need hostNetwork/hostPID; not required for the application alerts.
+nodeExporter: { enabled: false }
+
+prometheus:
+  prometheusSpec:
+    retention: 3d
+    retentionSize: 1GB
+    scrapeInterval: 30s
+    evaluationInterval: 30s
+    # Pick up ServiceMonitors / PrometheusRules from every namespace (the app chart's too),
+    # not only the ones labelled with this Helm release.
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+    probeSelectorNilUsesHelmValues: false
+    resources:
+      requests: { cpu: 100m, memory: 400Mi }
+      limits: { memory: 1Gi }
+    # Local cluster: metrics are disposable, so no PVC (emptyDir). Production: a PVC
+    # or remote_write to long-term storage.
+
+alertmanager:
+  alertmanagerSpec:
+    resources:
+      requests: { cpu: 10m, memory: 32Mi }
+      limits: { memory: 128Mi }
+  # Notification routing. No real receiver is configured in the repository (it would need
+  # credentials); critical alerts go to the "critical" receiver, which is where a Slack /
+  # PagerDuty / e-mail integration would be attached via a Secret (see docs/monitoring.md).
+  config:
+    route:
+      receiver: "null"
+      group_by: [alertname, namespace]
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 4h
+      routes:
+        - receiver: "null"
+          matchers: ['alertname = "Watchdog"']
+        - receiver: critical
+          matchers: ['severity = "critical"']
+          repeat_interval: 1h
+    receivers:
+      - name: "null"
+      - name: critical
+    inhibit_rules:
+      - source_matchers: ['severity = "critical"']
+        target_matchers: ['severity = "warning"']
+        equal: [alertname, namespace]
+
+prometheusOperator:
+  resources:
+    requests: { cpu: 20m, memory: 64Mi }
+    limits: { memory: 256Mi }
+
+kube-state-metrics:
+  resources:
+    requests: { cpu: 10m, memory: 48Mi }
+    limits: { memory: 192Mi }
+
+grafana:
+  enabled: true
+  # Never the chart's well-known default password: install.sh creates this Secret with a
+  # random password. Grafana is not exposed (ClusterIP); access via kubectl port-forward.
+  admin:
+    existingSecret: grafana-admin
+    userKey: admin-user
+    passwordKey: admin-password
+  # First start (DB migrations, app registrations) takes minutes on a small node; with 256Mi
+  # it ran into its memory limit and the liveness probe killed it before HTTP came up.
+  resources:
+    requests: { cpu: 50m, memory: 192Mi }
+    limits: { memory: 512Mi }
+  livenessProbe:
+    httpGet: { path: /api/health, port: 3000 }
+    initialDelaySeconds: 240
+    periodSeconds: 10
+    timeoutSeconds: 30
+    failureThreshold: 10
+  sidecar:
+    dashboards:
+      enabled: true
+      label: grafana_dashboard
+      labelValue: "1"
+      searchNamespace: ALL     # the app chart ships its dashboard in its own namespace
+  defaultDashboardsEnabled: true

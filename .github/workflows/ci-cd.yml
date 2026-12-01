@@ -1,0 +1,291 @@
+# CI/CD: test -> build -> scan -> push -> deploy. Every stage gates the next one, so a failing
+# test, lint, audit or vulnerability scan stops the pipeline before an image is published.
+#
+#   pull_request : all checks + image build & scan (nothing is pushed or deployed)
+#   push to main : the above + push images to GHCR + deploy to the k3s cluster
+#                  (deploy only when the repository variable DEPLOY_ENABLED is "true")
+#
+# Third-party actions are pinned to commit SHAs (tag in the comment); Dependabot bumps them.
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  NODE_VERSION: "24"
+  PYTHON_VERSION: "3.12"
+  HELM_VERSION: v3.21.0
+  TRIVY_IMAGE: aquasec/trivy:0.76.2
+  MONGO_IMAGE: mongo:8.0.38-noble
+
+jobs:
+  # ---------------------------------------------------------------- tests & static checks
+  backend:
+    name: Backend · lint, unit + integration tests, audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: mern-project/server
+    services:
+      mongo:
+        image: mongo:8.0.38-noble
+        ports: ["27017:27017"]
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping: 1}).ok'"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: mern-project/server/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run lint
+      - name: Tests (CRUD integration tests run against the mongo service)
+        run: npm test
+        env:
+          TEST_MONGODB_URI: mongodb://localhost:27017
+      - name: Dependency audit (production deps, high+)
+        run: npm audit --omit=dev --audit-level=high
+
+  frontend:
+    name: Frontend · lint, tests, build, audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: mern-project/client
+    env:
+      CYPRESS_INSTALL_BINARY: "0"   # e2e binary is not needed for unit tests / build
+      CI: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: mern-project/client/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run lint
+      - run: npm run test:ci
+      - run: npm run build
+      - name: Dependency audit (production deps, high+)
+        run: npm audit --omit=dev --audit-level=high
+
+  etl:
+    name: ETL · lint, unit + integration tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: python-project
+    services:
+      mongo:
+        image: mongo:8.0.38-noble
+        ports: ["27017:27017"]
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping: 1}).ok'"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: python-project/requirements*.txt
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - run: ruff check .
+      - name: Tests (upsert integration test runs against the mongo service)
+        run: pytest -q
+        env:
+          TEST_MONGODB_URI: mongodb://localhost:27017
+
+  infra:
+    name: Infra · Helm lint, shellcheck, Trivy config + secret scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: Helm lint + render
+        run: |
+          chart=infra/helm/mern-stack
+          helm lint "$chart" --strict
+          helm lint "$chart" --strict -f "$chart/values-local.yaml"
+          helm template mern "$chart" -n mern > rendered.yaml
+          echo "rendered $(grep -c '^kind:' rendered.yaml) objects"
+      - name: Alert rules (promtool + every alert has severity and namespace labels)
+        run: |
+          helm template mern infra/helm/mern-stack -n mern --api-versions monitoring.coreos.com/v1 \
+            -s templates/monitoring.yaml > monitoring.yaml
+          python3 - <<'EOF'
+          import sys, yaml
+          docs = [d for d in yaml.safe_load_all(open("monitoring.yaml")) if d and d["kind"] == "PrometheusRule"]
+          spec = docs[0]["spec"]
+          yaml.safe_dump(spec, open("rules.yaml", "w"))
+          bad = [r["alert"] for g in spec["groups"] for r in g["rules"]
+                 if "alert" in r and not {"severity", "namespace"} <= set(r.get("labels", {}))]
+          print(f"{sum(len(g['rules']) for g in spec['groups'])} rules; missing labels: {bad or 'none'}")
+          sys.exit(1 if bad else 0)
+          EOF
+          docker run --rm -v "$PWD/rules.yaml:/rules.yaml:ro" --entrypoint promtool \
+            quay.io/prometheus/prometheus:v3.5.0 check rules /rules.yaml
+      - name: shellcheck
+        run: shellcheck -S warning infra/scripts/*.sh infra/setup/*.sh infra/monitoring/*.sh infra/helm/mern-stack/files/*.sh
+      - name: Trivy misconfiguration scan (chart, Dockerfiles, compose)
+        run: |
+          docker run --rm -v "$PWD:/src:ro" "$TRIVY_IMAGE" config \
+            --exit-code 1 --severity HIGH,CRITICAL /src
+      - name: Trivy secret scan (repository)
+        run: |
+          docker run --rm -v "$PWD:/src:ro" "$TRIVY_IMAGE" fs \
+            --scanners secret --exit-code 1 /src
+
+  # ---------------------------------------------------------------- images
+  images:
+    name: Image · ${{ matrix.image }}
+    needs: [backend, frontend, etl, infra]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write   # push to ghcr.io (only used on main)
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { image: mern-backend,  context: mern-project/server }
+          - { image: mern-frontend, context: mern-project/client }
+          - { image: github-etl,    context: python-project }
+    env:
+      PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/${{ matrix.image }}" >> "$GITHUB_ENV"
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=sha,prefix=sha-
+            type=ref,event=branch
+            type=ref,event=pr
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build (loaded locally for scanning)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.context }}
+          load: true
+          push: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: APP_VERSION=sha-${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+      - name: Trivy DB cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/trivy
+          key: trivy-db-${{ github.run_id }}
+          restore-keys: trivy-db-
+      - name: Trivy image scan (fail on fixable HIGH/CRITICAL)
+        run: |
+          ref="$(head -n1 <<<"${{ steps.meta.outputs.tags }}")"
+          mkdir -p ~/.cache/trivy reports
+          scan() { docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+                     -v "$HOME/.cache/trivy:/root/.cache/" "$TRIVY_IMAGE" image "$@" "$ref"; }
+          # full report (all severities) as an artifact, then the gate
+          scan --no-progress --format table > "reports/${{ matrix.image }}-trivy.txt" || true
+          scan --no-progress --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed --format table
+      - name: Upload scan report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-${{ matrix.image }}
+          path: reports/
+          retention-days: 14
+      - name: Log in to GHCR
+        if: env.PUSH == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push the scanned image (exactly what was tested)
+        if: env.PUSH == 'true'
+        run: |
+          while read -r tag; do
+            [ -n "$tag" ] && docker push "$tag"
+          done <<<"${{ steps.meta.outputs.tags }}"
+
+  # ---------------------------------------------------------------- deploy
+  deploy:
+    name: Deploy · k3s (helm upgrade --atomic + helm test)
+    needs: images
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    # Self-hosted runner on the k3s node (WSL2). Only ever runs for pushes to main,
+    # never for pull requests, so untrusted code cannot reach the cluster.
+    runs-on: [self-hosted, linux, k3s]
+    environment: local-k3s
+    timeout-minutes: 20
+    concurrency:
+      group: deploy-local-k3s
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    env:
+      NAMESPACE: mern
+      RELEASE: mern
+      GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}   # optional: needed when the packages are private
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Image pull secret (private packages only)
+        if: env.GHCR_PULL_TOKEN != ''
+        run: |
+          kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+          kubectl -n "$NAMESPACE" create secret docker-registry ghcr-pull \
+            --docker-server=ghcr.io --docker-username="${GITHUB_REPOSITORY_OWNER}" \
+            --docker-password="$GHCR_PULL_TOKEN" --dry-run=client -o yaml | kubectl apply -f -
+          echo "PULL_ARGS=--set global.imagePullSecrets[0].name=ghcr-pull" >> "$GITHUB_ENV"
+      - name: helm upgrade --install --atomic, then helm test
+        run: |
+          # shellcheck disable=SC2086
+          infra/scripts/deploy.sh infra/helm/mern-stack/values.yaml \
+            --set global.imageRegistry="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}" \
+            --set global.imageTag="sha-${GITHUB_SHA::7}" \
+            --set global.imagePullPolicy=IfNotPresent \
+            --set ingress.host="${{ vars.INGRESS_HOST || 'mern.local' }}" \
+            ${PULL_ARGS:-}
+      - name: Diagnostics on failure (release was rolled back by --atomic)
+        if: failure()
+        run: |
+          helm -n "$NAMESPACE" history "$RELEASE" --max 5 || true
+          kubectl -n "$NAMESPACE" get pods -o wide || true
+          kubectl -n "$NAMESPACE" get events --sort-by=.lastTimestamp | tail -30 || true

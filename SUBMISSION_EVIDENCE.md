@@ -1,5 +1,7 @@
 # SUBMISSION EVIDENCE
 
+> **Submission note:** The evidence is in Turkish in [`TESLIM_KANITLARI.md`](TESLIM_KANITLARI.md) (same sections); screenshots are in [`docs/screenshots/`](docs/screenshots/). This English template is kept unchanged.
+
 For the submission to be considered complete, add screenshots of the running system to the `docs/screenshots/` directory and specify the related file path under each item below.
 
 Screenshots must not expose real credentials, tokens, passwords, private keys, or sensitive connection details.

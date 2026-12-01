@@ -1,0 +1,16 @@
+# Only ETL.py and requirements.txt are needed in the image.
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache
+tests
+requirements-dev.txt
+pyproject.toml
+.env
+.env.*
+.git
+.gitignore
+.dockerignore
+Dockerfile
+*.md

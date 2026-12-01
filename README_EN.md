@@ -1,5 +1,7 @@
 # 2NTECH DevOps Technical Case
 
+> **Submission note:** The solution is documented in Turkish. Start with [`README.md`](README.md) (architecture, setup, test, deployment, rollback, cleanup, troubleshooting); answers are in [`CASE_SONU_CEVAPLARI.md`](CASE_SONU_CEVAPLARI.md) and evidence in [`TESLIM_KANITLARI.md`](TESLIM_KANITLARI.md). The original case README follows unchanged.
+
 For case requirements, submission scope, and assessment details, read **`DevOps_Technical_Case_EN.docx`**.
 
 > The starter applications intentionally contain production-readiness issues. Existing behavior in the application code must not be assumed to be correct. The candidate is expected to analyze and prioritize critical issues, implement the necessary improvements, and document the decisions made.

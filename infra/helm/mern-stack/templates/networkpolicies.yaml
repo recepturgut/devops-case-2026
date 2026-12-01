@@ -1,0 +1,179 @@
+{{- if .Values.networkPolicy.enabled -}}
+{{- $np := .Values.networkPolicy -}}
+{{- $fn := include "mern.fullname" . -}}
+{{- $inst := dict "app.kubernetes.io/instance" .Release.Name -}}
+# Allowed traffic (everything else is dropped):
+#
+#   ingress controller --8080--> frontend --5050--> backend --27017--> mongo
+#   etl --27017--> mongo,  etl --443--> GitHub API (public IPs only)
+#   helm test pod --8080--> frontend
+#   monitoring namespace --5050--> backend /metrics
+#   all pods --53--> cluster DNS
+#
+# 1) Default deny, in and out, for every pod of this release.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fn }}-default-deny
+  labels: {{- include "mern.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{- toYaml $inst | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+---
+# 2) DNS for everyone.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fn }}-allow-dns
+  labels: {{- include "mern.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{- toYaml $inst | nindent 6 }}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: kube-system }
+          podSelector:
+            matchLabels: { k8s-app: kube-dns }
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+---
+# 3) frontend: reachable from the ingress controller (and helm test), may call the backend.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fn }}-frontend
+  labels: {{- include "mern.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{- include "mern.selectorLabels" (dict "ctx" . "component" "frontend") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: {{ $np.ingressController.namespace }} }
+          podSelector:
+            matchLabels: {{- toYaml $np.ingressController.podLabels | nindent 14 }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              mern-stack.io/frontend-client: "true"
+      ports:
+        - { protocol: TCP, port: 8080 }
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {{- include "mern.selectorLabels" (dict "ctx" . "component" "backend") | nindent 14 }}
+      ports:
+        - { protocol: TCP, port: 5050 }
+---
+# 4) backend: reachable from the frontend (and Prometheus), may call MongoDB.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fn }}-backend
+  labels: {{- include "mern.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{- include "mern.selectorLabels" (dict "ctx" . "component" "backend") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              mern-stack.io/backend-client: "true"
+        {{- with $np.metricsNamespace }}
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: {{ . }} }
+        {{- end }}
+      ports:
+        - { protocol: TCP, port: 5050 }
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {{- include "mern.selectorLabels" (dict "ctx" . "component" "mongo") | nindent 14 }}
+      ports:
+        - { protocol: TCP, port: 27017 }
+---
+# 5) mongo: only pods labelled as mongo clients (backend, etl, backup/restore jobs).
+#    No egress rule besides DNS: the database never initiates connections.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fn }}-mongo
+  labels: {{- include "mern.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{- include "mern.selectorLabels" (dict "ctx" . "component" "mongo") | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              mern-stack.io/mongo-client: "true"
+      ports:
+        - { protocol: TCP, port: 27017 }
+---
+# 6) mongo clients other than the backend (etl, backup, restore) may reach MongoDB.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fn }}-mongo-clients
+  labels: {{- include "mern.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      mern-stack.io/mongo-client: "true"
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {{- include "mern.selectorLabels" (dict "ctx" . "component" "mongo") | nindent 14 }}
+      ports:
+        - { protocol: TCP, port: 27017 }
+---
+# 7) in-namespace frontend clients (helm test pod) may reach the frontend.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fn }}-frontend-clients
+  labels: {{- include "mern.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      mern-stack.io/frontend-client: "true"
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {{- include "mern.selectorLabels" (dict "ctx" . "component" "frontend") | nindent 14 }}
+      ports:
+        - { protocol: TCP, port: 8080 }
+---
+# 8) HTTPS to the internet (GitHub API) for pods that need it (etl), private ranges excluded.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fn }}-internet-egress
+  labels: {{- include "mern.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      mern-stack.io/internet-egress: "true"
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: {{ $np.etlEgressCIDR }}
+            except: {{- toYaml $np.etlEgressExcept | nindent 14 }}
+      ports:
+        - { protocol: TCP, port: 443 }
+{{- end }}
