@@ -9,7 +9,7 @@ Cevaplarınızın kısa, somut ve teknik kararlarınızı açıklayacak düzeyde
 ## Aday Bilgileri
 
 - **Ad Soyad:** Recep Sefa Turgut
-- **Repository adresi:** _<doldurulacak>_
+- **Repository adresi:** https://github.com/recepturgut/devops-case-2026
 - **Çalışmanın tamamlandığı tarih:** 2026-12-01
 - **Kullanılan hedef ortam:** Sanal Makine + Yerel Kubernetes: Windows 11 üzerinde WSL2 (Ubuntu 24.04) içinde tek node'lu **k3s v1.37.2**, Helm 3.21. Yerel doğrulama için ek olarak Docker Compose.
 
