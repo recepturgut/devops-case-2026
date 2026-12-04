@@ -38,7 +38,7 @@
   "proxy": "http://localhost:5050",
   "devDependencies": {
     "@testing-library/jest-dom": "^6.9.1",
-    "@testing-library/react": "^14.3.1",
+    "@testing-library/react": "^16.3.3",
     "cypress": "^13.17.0",
     "react-scripts": "^5.0.1"
   },
